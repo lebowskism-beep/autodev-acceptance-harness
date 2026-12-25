@@ -1,0 +1,125 @@
+name: Synthetic Node Acceptance Executor
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: "Opaque task identifier (letters, numbers, dot, underscore, hyphen)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acceptance-${{ inputs.task_id }}
+  cancel-in-progress: false
+
+jobs:
+  node-tests:
+    name: Run isolated Node tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Validate task identifier
+        shell: bash
+        env:
+          TASK_ID: ${{ inputs.task_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TASK_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+            echo "Invalid task_id" >&2
+            exit 2
+          fi
+
+      - name: Checkout synthetic harness
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Run Node tests in isolated container
+        id: tests
+        shell: bash
+        env:
+          TASK_ID: ${{ inputs.task_id }}
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/acceptance-results"
+          RESULT_DIR="$RUNNER_TEMP/acceptance-results"
+          LOG="$RESULT_DIR/test-output.log"
+          MANIFEST="$RESULT_DIR/result.json"
+          IMAGE="node:24.24.0-bookworm-slim"
+          STARTED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          # Pulling the pinned Node release happens on the trusted runner.
+          # The untrusted test process itself receives no network.
+          if ! docker pull "$IMAGE"; then
+            printf '{"task_id":"%s","status":"executor_error","reason":"image_pull_failed"}\n' "$TASK_ID" > "$MANIFEST"
+            exit 0
+          fi
+
+          set +e
+          timeout --signal=TERM --kill-after=5s 45s docker run --rm \
+            --network none \
+            --user 10001:10001 \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --pids-limit 128 \
+            --memory 1g \
+            --cpus 1 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/workspace,readonly" \
+            --workdir /workspace \
+            --env "TASK_ID=$TASK_ID" \
+            "$IMAGE" node --test --test-reporter=spec > "$LOG" 2>&1
+          TEST_EXIT=$?
+          set -e
+
+          ENDED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cat "$LOG"
+          node -e '
+            const fs = require("node:fs");
+            const [taskId, exitCode, started, ended, out] = process.argv.slice(1);
+            const output = fs.readFileSync(out, "utf8");
+            const result = {
+              task_id: taskId,
+              command: "node --test --test-reporter=spec",
+              runtime_image: "node:24.24.0-bookworm-slim",
+              network: "disabled",
+              container_user: "10001:10001",
+              exit_code: Number(exitCode),
+              status: Number(exitCode) === 0 ? "passed" : "failed",
+              started_at: started,
+              ended_at: ended,
+              output_file: "test-output.log",
+              output_bytes: Buffer.byteLength(output)
+            };
+            fs.writeFileSync(process.env.MANIFEST, JSON.stringify(result, null, 2) + "\n");
+          ' "$TASK_ID" "$TEST_EXIT" "$STARTED" "$ENDED" "$LOG"
+          echo "test_exit_code=$TEST_EXIT" >> "$GITHUB_OUTPUT"
+        env:
+          MANIFEST: ${{ runner.temp }}/acceptance-results/result.json
+
+      - name: Upload bounded result artifact
+        if: always()
+        uses: actions/upload-artifact@0b7f8abb1508181956e8e162db84b466c27e18ce
+        with:
+          name: acceptance-results-${{ inputs.task_id }}
+          path: ${{ runner.temp }}/acceptance-results/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Propagate test result
+        if: always() && steps.tests.outputs.test_exit_code != ''
+        shell: bash
+        env:
+          TEST_EXIT_CODE: ${{ steps.tests.outputs.test_exit_code }}
+        run: |
+          if [[ "$TEST_EXIT_CODE" != "0" ]]; then
+            echo "Synthetic test suite failed with exit code $TEST_EXIT_CODE" >&2
+            exit 1
+          fi
